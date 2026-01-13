@@ -1,0 +1,381 @@
+---
+title: "ADM_Final_Project"
+author: "Shrishty Kashyap"
+date: "2025-05-05"
+output: html_document
+---
+
+```{r}
+#Loading the Essential Libraries
+library(tidyverse, warn.conflicts = FALSE)
+library(readr, warn.conflicts = FALSE)
+library(knitr, warn.conflicts= FALSE)
+library(caret, warn.conflicts = FALSE)
+library(randomForest, warn.conflicts = FALSE)
+library(glmnet, warn.conflicts = FALSE)
+library(ranger, warn.conflicts = FALSE)
+library(e1071, warn.conflicts = FALSE)
+library(nnet, warn.conflicts = FALSE)
+```
+
+```{r}
+#Loading the dataset
+Train_Data<- read.csv("C:/Users/shris/Downloads/train_v3.csv")
+```
+
+```{r}
+# Number of rows and columns
+dim(Train_Data)
+
+# Structure of dataset (variable types, a few examples)
+str(Train_Data[, c(1:5, 756:760)])
+```
+```{r}
+# Create a working copy of the dataset
+Clean_Data <- Train_Data
+
+# Ensure 'loss' is numeric and preserved
+Clean_Data$loss <- as.numeric(Clean_Data$loss)
+
+```
+
+```{r}
+# Remove id column
+Clean_Data <- Clean_Data[, !names(Clean_Data) %in% "id"]
+
+# Find columns with zero variance
+zero_var_cols <- names(Clean_Data)[sapply(Clean_Data, function(x) length(unique(x)) == 1)]
+#Remove them
+Clean_Data <- Clean_Data[, !names(Clean_Data) %in% zero_var_cols]
+
+```
+
+
+```{r}
+# Total number of missing values
+sum(is.na(Clean_Data))
+
+# Number of columns that contain missing values
+sum(colSums(is.na(Clean_Data)) > 0)
+
+```
+
+```{r}
+# Impute missing values using median
+preprocess_median <- preProcess(Clean_Data, method = "medianImpute")
+
+Imputed_Data <- predict(preprocess_median, newdata = Clean_Data)
+
+# Confirm no missing values remain
+sum(is.na(Imputed_Data))
+
+```
+
+```{r}
+# Add log-transformed target variable
+Imputed_Data$log_loss <- log1p(Imputed_Data$loss)
+
+# Check it
+summary(Imputed_Data$log_loss)
+
+```
+```{r}
+# Plot raw loss and log loss side-by-side
+par(mfrow = c(1,2))
+hist(Clean_Data$loss, breaks = 100, col = "skyblue", main = "Original Loss", xlab = "Loss")
+hist(Imputed_Data$log_loss, breaks = 100, col = "orange", main = "Log-Transformed Loss", xlab = "log1p(Loss)")
+par(mfrow = c(1,1))
+
+```
+
+
+```{r}
+# Prepare matrix for Lasso
+x <- model.matrix(log_loss ~ ., data = Imputed_Data[, !(names(Imputed_Data) %in% "loss")])[,-1]
+y <- Imputed_Data$log_loss
+
+# Fit Lasso with cross-validation
+set.seed(123)
+lasso_cv <- cv.glmnet(x, y, alpha = 1, nfolds = 10)
+
+# Plot cross-validation results
+plot(lasso_cv)
+
+# Extract non-zero coefficients
+selected_vars <- rownames(coef(lasso_cv, s = "lambda.min"))[coef(lasso_cv, s = "lambda.min")[,1] != 0]
+selected_vars <- selected_vars[selected_vars != "(Intercept)"]
+
+# Display selected features
+selected_vars
+
+```
+
+
+```{r}
+# Create new dataset with selected variables + target
+lasso_selected_data <- Imputed_Data[, c(selected_vars, "log_loss")]
+
+# Confirm shape
+dim(lasso_selected_data)
+
+```
+
+```{r}
+# Exclude target before PCA
+pca_input <- lasso_selected_data[, !(names(lasso_selected_data) %in% "log_loss")]
+
+# Perform PCA
+pca_result <- prcomp(pca_input, center = TRUE, scale. = TRUE)
+
+# Variance explained
+summary(pca_result)
+
+# Scree plot
+plot(pca_result, type = "l", main = "Scree Plot of Principal Components")
+
+```
+
+```{r}
+# Cumulative explained variance
+explained_var <- cumsum(pca_result$sdev^2 / sum(pca_result$sdev^2))
+num_components <- which(explained_var >= 0.90)[1]
+num_components
+
+```
+```{r}
+# Create dataset of top principal components + target
+pca_scores <- as.data.frame(pca_result$x[, 1:num_components])
+pca_scores$log_loss <- lasso_selected_data$log_loss
+
+```
+
+
+```{r}
+# Set seed for reproducibility and define 5-fold cross-validation
+set.seed(123)
+ctrl <- trainControl(method = "cv", number = 5)
+
+```
+
+
+```{r}
+# Train a simple linear regression model
+lm_model <- train(
+  log_loss ~ .,
+  data = pca_scores,
+  method = "lm",
+  trControl = ctrl
+)
+
+# Print performance metrics
+print(lm_model)
+
+# Predict and evaluate Linear Regression
+lm_preds <- predict(lm_model, newdata = pca_scores)
+lm_loss <- expm1(lm_preds)
+actual_loss <- expm1(pca_scores$log_loss)
+
+mae_lm <- mean(abs(lm_loss - actual_loss))
+rmse_lm <- sqrt(mean((lm_loss - actual_loss)^2))
+
+mae_lm
+rmse_lm
+
+```
+
+```{r}
+# Train Random Forest on PCA data (without tuning)
+rf_model_fast <- ranger(
+  formula = log_loss ~ .,
+  data = pca_scores,
+  num.trees = 100,    
+  mtry = floor(sqrt(ncol(pca_scores) - 1)),  # common default: √num_features
+  importance = "impurity",
+  seed = 123
+)
+
+rf_model_fast
+
+# Predict using Random Forest model
+rf_preds <- predict(rf_model_fast, data = pca_scores)$predictions
+
+# Back-transform predictions
+rf_loss <- expm1(rf_preds)
+actual_loss <- expm1(pca_scores$log_loss)
+
+# Calculate metrics
+mae_rf <- mean(abs(rf_loss - actual_loss))
+rmse_rf <- sqrt(mean((rf_loss - actual_loss)^2))
+
+mae_rf
+rmse_rf
+```
+
+```{r}
+# Train Ridge Regression with caret
+ridge_model <- train(
+  log_loss ~ .,
+  data = pca_scores,
+  method = "glmnet",
+  trControl = ctrl,
+  tuneGrid = expand.grid(
+    alpha = 0,                       # Ridge
+    lambda = 10^seq(-4, 1, length = 10)
+  )
+)
+
+# Predict
+ridge_preds <- predict(ridge_model, newdata = pca_scores)
+ridge_loss <- expm1(ridge_preds)
+actual_loss <- expm1(pca_scores$log_loss)
+
+# Evaluate
+mae_ridge <- mean(abs(ridge_loss - actual_loss))
+rmse_ridge <- sqrt(mean((ridge_loss - actual_loss)^2))
+
+mae_ridge
+rmse_ridge
+
+```
+
+```{r}
+nn_model <- train(
+  log_loss ~ .,
+  data = pca_scores,
+  method = "nnet",
+  linout = TRUE,     # regression
+  trace = FALSE,
+  maxit = 100,       # fewer iterations for speed
+  tuneGrid = expand.grid(size = 5, decay = 0.1),
+  trControl = trainControl(method = "cv", number = 3)
+)
+
+# Predict and evaluate
+nn_preds <- predict(nn_model, newdata = pca_scores)
+nn_loss <- expm1(nn_preds)
+actual_loss <- expm1(pca_scores$log_loss)
+
+mae_nn <- mean(abs(nn_loss - actual_loss))
+rmse_nn <- sqrt(mean((nn_loss - actual_loss)^2))
+
+mae_nn
+rmse_nn
+
+
+```
+
+
+```{r}
+# Load library
+library(xgboost)
+
+# Prepare data
+xgb_matrix <- xgb.DMatrix(data = as.matrix(pca_scores[, -ncol(pca_scores)]), label = pca_scores$log_loss)
+
+# Set parameters
+params <- list(
+  objective = "reg:squarederror",
+  eval_metric = "rmse",
+  max_depth = 6,
+  eta = 0.1,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+# Train model
+set.seed(123)
+xgb_model <- xgb.train(
+  params = params,
+  data = xgb_matrix,
+  nrounds = 100,
+  verbose = 0
+)
+
+# Predict
+xgb_preds <- predict(xgb_model, xgb_matrix)
+
+# Back-transform and evaluate
+xgb_loss <- expm1(xgb_preds)
+actual_loss <- expm1(pca_scores$log_loss)
+
+# Metrics
+mae_xgb <- mean(abs(xgb_loss - actual_loss))
+rmse_xgb <- sqrt(mean((xgb_loss - actual_loss)^2))
+
+# Output
+mae_xgb
+rmse_xgb
+
+```
+
+```{r}
+# Create a comparison table
+model_results <- data.frame(
+  Model = c("Linear Regression", "Random Forest", "Ridge Regression", 
+            "Neural Network", "XGBoost"),
+  MAE = c(mae_lm, mae_rf, mae_ridge, mae_nn, mae_xgb),
+  RMSE = c(rmse_lm, rmse_rf, rmse_ridge, rmse_nn, rmse_xgb)
+)
+
+# Sort by RMSE (ascending)
+model_results <- model_results[order(model_results$RMSE), ]
+
+# View results
+print(model_results)
+
+# Optional: Visualize RMSE
+library(ggplot2)
+
+ggplot(model_results, aes(x = reorder(Model, RMSE), y = RMSE)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Model Performance (RMSE)", x = "Model", y = "RMSE") +
+  theme_minimal()
+
+```
+
+```{r}
+#Loading the Test Data 
+Test_Data<- read.csv("C:/Users/shris/Downloads/test__no_lossv3.csv")
+```
+
+```{r}
+# Save ID column separately
+test_ids <- Test_Data$id
+
+# Remove the id column for processing
+Test_Data <- Test_Data[, !names(Test_Data) %in% "id"]
+
+# Remove zero variance columns (same as training)
+Test_Data <- Test_Data[, !(names(Test_Data) %in% zero_var_cols)]
+
+# Apply the same median imputation model used in training
+Test_Imputed <- predict(preprocess_median, newdata = Test_Data)
+
+# Keep only Lasso-selected features
+Test_Selected <- Test_Imputed[, selected_vars]
+
+# Apply PCA transformation using the training PCA model
+Test_PCA <- predict(pca_result, newdata = Test_Selected)
+
+# Select top N principal components (same number as used in training)
+Test_PCA_Scores <- as.data.frame(Test_PCA[, 1:num_components])
+
+# Predict using the trained Random Forest model
+Test_Log_Pred <- predict(rf_model_fast, data = Test_PCA_Scores)$predictions
+
+# Convert back from log scale
+Test_Pred_Loss <- expm1(Test_Log_Pred)
+
+# Prepare output with ID
+Predicted_Loss_RF <- data.frame(id = test_ids, predicted_loss = Test_Pred_Loss)
+
+```
+
+```{r}
+# Save to CSV
+write.csv(Predicted_Loss_RF, "Predicted_Loss_RF.csv", row.names = FALSE)
+```
+
+
+
